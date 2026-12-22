@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { parseSanitizedPost } from '../../src/tumblr/parser';
 import { renderPostDocument, renderPostBodyXhtml, renderContentBlocks } from '../../src/epub/xhtml-renderer';
 import type { SanitizedPost } from '../../src/tumblr/extract-types';
-import type { NormalizedPost } from '../../src/tumblr/types';
+import type { NormalizedPost, NormalizedBlock } from '../../src/tumblr/types';
 
 function fixture(name: string): SanitizedPost {
   return JSON.parse(readFileSync(path.resolve(__dirname, '../fixtures/raw', name), 'utf8')).posts[0] as SanitizedPost;
@@ -179,6 +179,37 @@ describe('XHTML renderer', () => {
     expect(doc.xhtml).toContain('xmlns="http://www.w3.org/1999/xhtml"');
     expect(doc.xhtml).toContain('href="../styles/style.css"');
     expect(doc.filenameBase).toMatch(/^tumblr-/);
+  });
+
+  it('chunks very long posts into multiple spine documents without losing content', () => {
+    const blocks: NormalizedBlock[] = [];
+    const words = 'Lorem ipsum dolor sit amet, consectetur adipiscing elit. '.repeat(12);
+    for (let i = 0; i < 1500; i++) {
+      blocks.push({ kind: 'text', text: `Block ${i}: ${words}`, formatting: [] });
+    }
+    const post: NormalizedPost = {
+      id: 'long', blogName: 'b', timestamp: 1794060002, tags: [],
+      content: blocks, layout: [], trail: [], unknowns: [],
+    };
+    const doc = renderPostDocument(post);
+    expect(doc.parts.length).toBeGreaterThan(1);
+    // every block's text survives across the parts, in order
+    const all = doc.parts.join('');
+    for (let i = 0; i < blocks.length; i++) {
+      expect(all).toContain(`Block ${i}:`);
+    }
+    const firstBlock = all.indexOf('Block 0:');
+    const lastBlock = all.lastIndexOf(`Block ${blocks.length - 1}:`);
+    expect(firstBlock).toBeGreaterThan(-1);
+    expect(lastBlock).toBeGreaterThan(firstBlock);
+    // each part is a complete standalone XHTML document with the shared stylesheet link
+    for (const part of doc.parts) {
+      expect(part).toContain('<?xml version="1.0" encoding="UTF-8"?>');
+      expect(part).toContain('<html xmlns="http://www.w3.org/1999/xhtml"');
+      expect(part).toContain('href="../styles/style.css"');
+    }
+    // single small posts stay a single document
+    expect(renderPostDocument(normalized('chat-root-content.json')).parts.length).toBe(1);
   });
   it('uses resolveMediaUrl for image assets and keeps safe fallback', () => {
     const post = normalized('link-block-root-content.json');

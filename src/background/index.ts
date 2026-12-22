@@ -55,9 +55,34 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
+async function waitDownloadTerminal(id: number): Promise<{ state?: string }> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (state?: string) => {
+      if (done) return;
+      done = true;
+      try { browser.downloads.onChanged.removeListener(listener); } catch { /* ignore */ }
+      resolve({ state });
+    };
+    function listener(delta: browser.downloads._OnChangedDownloadDelta) {
+      if (delta.id !== id) return;
+      if (delta.state?.current === 'complete' || delta.state?.current === 'canceled' || delta.state?.current === 'interrupted') {
+        finish(delta.state.current);
+      }
+    }
+    try { browser.downloads.onChanged.addListener(listener); } catch { finish(); }
+  });
+}
+
 async function downloadEpub(filename: string, bytes: Uint8Array): Promise<void> {
   const blob = new Blob([toArrayBuffer(bytes)], { type: 'application/epub+zip' });
   const url = URL.createObjectURL(blob);
+  let revoked = false;
+  const revoke = () => {
+    if (revoked) return;
+    revoked = true;
+    URL.revokeObjectURL(url);
+  };
   try {
     const id = await browser.downloads.download({
       url,
@@ -65,23 +90,19 @@ async function downloadEpub(filename: string, bytes: Uint8Array): Promise<void> 
       saveAs: true,
       conflictAction: 'uniquify',
     });
-    // Best-effort wait for terminal state; ignore if API shape differs.
-    if (typeof id === 'number' && browser.downloads?.onChanged) {
-      await new Promise<void>((resolve) => {
-        const timeout = setTimeout(() => { try { browser.downloads.onChanged.removeListener(listener); } catch {} resolve(); }, 120000);
-        function listener(delta: browser.downloads._OnChangedDownloadDelta) {
-          if (delta.id !== id) return;
-          if (delta.state?.current === 'complete' || delta.state?.current === 'canceled' || delta.state?.current === 'interrupted' || delta.error) {
-            clearTimeout(timeout);
-            try { browser.downloads.onChanged.removeListener(listener); } catch {}
-            resolve();
-          }
-        }
-        try { browser.downloads.onChanged.addListener(listener); } catch { clearTimeout(timeout); resolve(); }
-      });
+    if (typeof id === 'number') {
+      // The promise from downloads.download() resolves when the download item is
+      // CREATED, not when the bytes are written. Firefox reads the blob asynchronously,
+      // so revoking the object URL before the download reaches a terminal state can
+      // abort/truncate the file (especially large EPUBs). Wait for the terminal state
+      // and only then release the URL.
+      await waitDownloadTerminal(id);
     }
+  } catch (error) {
+    // download() rejected; the download never started, safe to revoke on unwind.
+    throw error;
   } finally {
-    URL.revokeObjectURL(url);
+    revoke();
   }
 }
 

@@ -27,7 +27,10 @@ function mediaTypeForPath(path: string, fallback: string): string {
 export interface PackageEpubOptions {
   title: string;
   filenameBase: string;
-  xhtml: string;
+  /** Single XHTML document (legacy shape). Use `parts` for long posts split across spine documents. */
+  xhtml?: string;
+  /** XHTML documents to include in the spine, in order. At least one document total is required. */
+  parts?: string[];
   assets: BinaryAsset[];
   identifier?: string;
   language?: string;
@@ -38,8 +41,11 @@ export function packageEpub(opts: PackageEpubOptions): Uint8Array {
   const id = opts.identifier || `tumblr-epub-${Date.now()}`;
   const lang = opts.language || 'en';
   const title = opts.title || 'Tumblr post';
+  const parts = opts.parts && opts.parts.length > 0 ? opts.parts : opts.xhtml ? [opts.xhtml] : [''];
+  const partFile = (i: number) => parts.length === 1 ? 'post.xhtml' : `part-${String(i + 1).padStart(2, '0')}.xhtml`;
+  const spineItems = parts.map((_, i) => `    <item id="post-${i + 1}" href="content/${partFile(i)}" media-type="application/xhtml+xml"/>`).join('\n');
   const manifestItems = [
-    `    <item id="post" href="content/post.xhtml" media-type="application/xhtml+xml"/>`,
+    ...spineItems.split('\n'),
     `    <item id="nav" href="content/nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>`,
     `    <item id="css" href="styles/style.css" media-type="text/css"/>`,
     ...opts.assets.map((a, i) => `    <item id="asset-${i + 1}" href="${escXml(a.path)}" media-type="${escXml(a.mediaType || mediaTypeForPath(a.path, 'application/octet-stream'))}"/>`),
@@ -71,16 +77,19 @@ export function packageEpub(opts: PackageEpubOptions): Uint8Array {
 ${manifestItems}
   </manifest>
   <spine>
-    <itemref idref="post"/>
+    ${parts.map((_, i) => `<itemref idref="post-${i + 1}"/>`).join('\n    ')}
   </spine>
 </package>
 `;
+  const navLinks = parts.map((_, i) => `<li><a href="${partFile(i)}">${i === 0 ? escXml(title) : escXml(`${title} (part ${i + 1})`)}</a></li>`).join('\n');
   const nav = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${escXml(lang)}" lang="${escXml(lang)}">
 <head><meta charset="utf-8"/><title>Navigation</title></head>
 <body>
-  <nav epub:type="toc" id="toc"><h1>Contents</h1><ol><li><a href="post.xhtml">${escXml(title)}</a></li></ol></nav>
+  <nav epub:type="toc" id="toc"><h1>Contents</h1><ol>
+${navLinks}
+  </ol></nav>
 </body>
 </html>
 `;
@@ -90,7 +99,7 @@ ${manifestItems}
     textEntry('META-INF/container.xml', container),
     textEntry('OEBPS/content.opf', opf),
     textEntry('OEBPS/content/nav.xhtml', nav),
-    textEntry('OEBPS/content/post.xhtml', opts.xhtml),
+    ...parts.map((part, i) => textEntry(`OEBPS/content/${partFile(i)}`, part)),
     textEntry('OEBPS/styles/style.css', EPUB_CSS),
     ...opts.assets.map((a) => binEntry(`OEBPS/${a.path.replace(/^\/+/, '')}`, a.bytes)),
   ];

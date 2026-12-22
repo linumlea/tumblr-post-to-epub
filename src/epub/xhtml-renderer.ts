@@ -28,7 +28,10 @@ export interface RenderOptions {
 }
 
 export interface RenderDocumentResult {
+  /** Single complete XHTML document (the whole post when it is small). */
   xhtml: string;
+  /** XHTML spine documents for the post; `xhtml` is always `parts[0]`. */
+  parts: string[];
   title: string;
   filenameBase: string;
   diagnostics: string[];
@@ -565,8 +568,167 @@ export function renderPostDocument(post: NormalizedPost, options: RenderOptions 
   const { body, diagnostics } = renderPostBodyXhtml(post, opts);
   const title = postTitle(post);
   const lang = 'en';
-  const xhtml = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html>\n<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${lang}" lang="${lang}">\n<head>\n  <meta charset="utf-8"/>\n  <title>${esc(title)}</title>\n  <link rel="stylesheet" type="text/css" href="${esc(opts.cssHref)}"/>\n</head>\n<body>\n${body}\n</body>\n</html>\n`;
-  return { xhtml, title, filenameBase: filenameBase(post), diagnostics };
+  const parts = chunkBodyIntoDocuments(body, title, opts.cssHref, lang);
+  return { xhtml: parts[0], parts, title, filenameBase: filenameBase(post), diagnostics };
+}
+
+// Very long posts render into a single XHTML string that can exceed reader/parser
+// tolerances (many EPUB readers degrade or stop on very large single spine files).
+// Chunk the rendered body at element boundaries into several XHTML documents so the
+// full post survives. For ordinary posts this returns exactly one document, byte-for-byte
+// identical to the previous single-file output.
+
+const MAX_XHTML_CHARS_PER_PART = 150_000;
+
+function openingTagName(seg: string): string {
+  const m = /^\s*<([a-zA-Z][a-zA-Z0-9-]*)/.exec(seg);
+  return m ? m[1].toLowerCase() : '';
+}
+
+// Returns the balanced element starting at `start` (where html[start] === '<') as a
+// raw substring, or undefined if the element is not well-formed.
+function balancedElement(html: string, start: number): string | undefined {
+  const openMatch = /^<([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*?)?>/s.exec(html.slice(start));
+  if (!openMatch) return undefined;
+  if (/<([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*?)?\/>$/.test(openMatch[0])) {
+    return openMatch[0];
+  }
+  const name = openMatch[1];
+  let i = start + openMatch[0].length;
+  let depth = 1;
+  const n = html.length;
+  while (i < n) {
+    if (html[i] !== '<') { i++; continue; }
+    if (html.startsWith('<!--', i)) {
+      const end = html.indexOf('-->', i + 4);
+      i = end === -1 ? n : end + 3;
+      continue;
+    }
+    const isClose = html[i + 1] === '/';
+    let j = isClose ? i + 2 : i + 1;
+    let tagName = '';
+    while (j < n && /[A-Za-z0-9-]/.test(html[j])) { tagName += html[j]; j++; }
+    let k = j;
+    let selfClosing = false;
+    while (k < n && html[k] !== '>') {
+      if (html[k] === '<') break;
+      if (html[k] === '/' && html[k + 1] === '>') { selfClosing = true; break; }
+      k++;
+    }
+    if (k >= n || html[k] !== '>') { i++; continue; }
+    if (!selfClosing) {
+      if (isClose) {
+        if (tagName === name) {
+          depth--;
+          if (depth === 0) return html.slice(start, k + 1);
+        }
+      } else if (tagName === name) {
+        depth++;
+      }
+    }
+    i = k + 1;
+  }
+  return undefined;
+}
+
+function topLevelElements(html: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < html.length) {
+    if (html[i] !== '<') { i++; continue; }
+    if (html.startsWith('<!--', i)) {
+      const end = html.indexOf('-->', i + 4);
+      i = end === -1 ? html.length : end + 3;
+      continue;
+    }
+    const el = balancedElement(html, i);
+    if (!el) break;
+    i += el.length;
+    out.push(el);
+  }
+  return out;
+}
+
+// Split the inner children of a container element into wrapped pieces, each sized to
+// fit within `maxChars`, repeating the container's opening tag (attributes preserved).
+function splitContainerInner(container: string, maxChars: number): string[] {
+  const openMatch = /^<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:\s[^>]*?)?)>/s.exec(container);
+  if (!openMatch || openMatch[1] === '/') return [container];
+  const name = openMatch[2];
+  const openTag = `<${name}${openMatch[3]}>`;
+  const openLen = openTag.length;
+  const closeTag = `</${name}>`;
+  const first = balancedElement(container, 0);
+  if (!first || container.length - first.length <= openLen + closeTag.length) return [container];
+  // Re-locate the inner boundaries by parsing the raw container.
+  const innerStart = openTag.length;
+  const innerEnd = container.length - closeTag.length;
+  const inner = container.slice(innerStart, innerEnd);
+  const pieces = topLevelElements(inner);
+  if (pieces.length < 2) return [container];
+  const out: string[] = [];
+  let group: string[] = [];
+  let len = 0;
+  for (const piece of pieces) {
+    if (len > 0 && len + piece.length > maxChars) {
+      out.push(openTag + group.join('') + closeTag);
+      group = [];
+      len = 0;
+    }
+    group.push(piece);
+    len += piece.length;
+  }
+  if (group.length) out.push(openTag + group.join('') + closeTag);
+  return out;
+}
+
+function collectChunks(html: string, maxChars: number): string[] {
+  const shards: string[] = [];
+  for (const el of topLevelElements(html)) {
+    const name = openingTagName(el);
+    if ((name === 'section' || name === 'div') && el.length > maxChars) {
+      shards.push(...splitContainerInner(el, maxChars));
+    } else {
+      shards.push(el);
+    }
+  }
+  const chunks: string[] = [];
+  let current: string[] = [];
+  let currentLen = 0;
+  for (const shard of shards) {
+    if (currentLen > 0 && currentLen + shard.length > maxChars) {
+      chunks.push(current.join(''));
+      current = [];
+      currentLen = 0;
+    }
+    current.push(shard);
+    currentLen += shard.length;
+  }
+  if (current.length) chunks.push(current.join(''));
+  return chunks.length ? chunks : [''];
+}
+
+// Split the rendered <article> body into one or more chunk bodies, preserving all
+// content. Splits only at element boundaries so every part stays well-formed XHTML.
+export function splitBodyIntoChunks(body: string, maxChars = MAX_XHTML_CHARS_PER_PART): string[] {
+  const articleOpen = body.indexOf('<article');
+  if (articleOpen === -1) return [body];
+  const afterOpen = body.indexOf('>', articleOpen);
+  if (afterOpen === -1) return [body];
+  const articleEnd = body.lastIndexOf('</article>');
+  if (articleEnd === -1 || articleEnd < afterOpen) return [body];
+  const prefix = body.slice(0, afterOpen + 1);
+  const suffix = body.slice(articleEnd);
+  const inner = body.slice(afterOpen + 1, articleEnd);
+  const chunks = collectChunks(inner, maxChars);
+  return chunks.map((chunk) => prefix + chunk + suffix);
+}
+
+function chunkBodyIntoDocuments(body: string, title: string, cssHref: string, lang: string): string[] {
+  const chunkBodies = splitBodyIntoChunks(body);
+  return chunkBodies.map((chunkBody) => {
+    return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html>\n<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${lang}" lang="${lang}">\n<head>\n  <meta charset="utf-8"/>\n  <title>${esc(title)}</title>\n  <link rel="stylesheet" type="text/css" href="${esc(cssHref)}"/>\n</head>\n<body>\n${chunkBody}\n</body>\n</html>\n`;
+  });
 }
 
 export { EPUB_CSS };

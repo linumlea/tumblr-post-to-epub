@@ -37,6 +37,22 @@ describe('epub zip/package', () => {
     expect(names[0]).toBe('mimetype');
     expect(names).toEqual(expect.arrayContaining(['META-INF/container.xml', 'OEBPS/content.opf', 'OEBPS/content/nav.xhtml', 'OEBPS/content/post.xhtml', 'OEBPS/styles/style.css', 'OEBPS/assets/001-image.gif']));
   });
+
+  it('packages multiple parts as separate spine documents in order', () => {
+    const epub = packageEpub({
+      title: 'T', filenameBase: 't',
+      parts: ['<html xmlns="http://www.w3.org/1999/xhtml"><body>one</body></html>', '<html xmlns="http://www.w3.org/1999/xhtml"><body>two</body></html>'],
+      assets: [],
+    });
+    const names = zipEntryNames(epub);
+    expect(names).toEqual(expect.arrayContaining(['OEBPS/content/part-01.xhtml', 'OEBPS/content/part-02.xhtml']));
+    expect(names).not.toContain('OEBPS/content/post.xhtml');
+    const opf = decodeUtf8(epub);
+    expect(opf).toContain('href="content/part-01.xhtml"');
+    expect(opf).toContain('href="content/part-02.xhtml"');
+    expect(opf).toContain('<itemref idref="post-1"/>');
+    expect(opf).toContain('<itemref idref="post-2"/>');
+  });
 });
 
 describe('export pipeline', () => {

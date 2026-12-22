@@ -74,7 +74,7 @@ export async function runExportPipeline(post: NormalizedPost, mediaPlan: MediaPl
     epub = packageEpub({
       title: rendered.title,
       filenameBase: rendered.filenameBase,
-      xhtml: rendered.xhtml,
+      parts: rendered.parts,
       assets: registry.assets,
       sourceUrl: post.canonicalUrl || post.url,
       identifier: post.id ? `tumblr-post-${post.blogName || 'unknown'}-${post.id}` : undefined,
